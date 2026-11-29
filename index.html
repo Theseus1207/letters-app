@@ -190,6 +190,7 @@
   .reasons { margin: 6px 0; padding-left: 1.2em; font-size: .92rem; }
   .report .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
   .report-result { margin-top: 8px; font-size: .9rem; color: var(--accent); }
+  .pill.flag { background: #f6e1dd; color: var(--danger); }
   /* ---------- 管理頁 ---------- */
   .trow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
   .trow:last-child { border-bottom: 0; }
@@ -281,6 +282,7 @@
   @media (prefers-reduced-motion: reduce) {
     .anim-overlay .glyph { animation: none !important; }
   }
+  .fine-print { font-size: .75rem; color: var(--muted); line-height: 1.5; margin: 14px 0 0; }
   .toast {
     position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #2f2a24; color: #fff;
     padding: 10px 18px; border-radius: 999px; font-size: .9rem; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20;
@@ -635,6 +637,8 @@ async function makeSupabaseApi() {
     report: (id, reason) => rpc('report_letter', { p_letter_id: id, p_reason: reason }),
     // 檢舉處理（管理者）
     listReports: st => rpc('admin_list_reports', { p_status: st }),
+    listHeld: st => rpc('admin_list_held', { p_status: st }),
+    resolveHeld: (id, action) => rpc('admin_resolve_held', { p_letter_id: id, p_action: action }),
     resolveReport: (id, action) => rpc('admin_resolve_report', { p_letter_id: id, p_action: action }),
     listBanned: () => rpc('admin_list_banned'),
     unban: handle => rpc('admin_unban', { p_handle: handle }),
@@ -648,6 +652,7 @@ async function makeSupabaseApi() {
         .on('broadcast', { event: 'new_letter' }, m => handler({ type: 'new_letter', ...(m.payload || {}) }))
         .on('broadcast', { event: 'bottle_picked' }, m => handler({ type: 'bottle_picked', ...(m.payload || {}) }))
         .on('broadcast', { event: 'new_report' }, m => handler({ type: 'new_report', ...(m.payload || {}) }))
+        .on('broadcast', { event: 'new_held' }, m => handler({ type: 'new_held', ...(m.payload || {}) }))
         .subscribe((status, err) => {
           // 手機把分頁丟到背景一陣子後，這條連線常常會斷掉又不會自己接回來
           // 斷線時把 channel 清空，下次呼叫 subscribe() 就會重新建立一條新的
@@ -708,7 +713,16 @@ function makeDemoApi() {
     if (!plainText(body) && !hasImage(body)) throw new Error('信件內容不能是空的');
     if (body.length > MAX_HTML) throw new Error('信件太長了');
   };
-  const add = l => { const row = { id: ++db.seq, reply_to: null, picked: null, read: null, created: Date.now(), ...l }; db.letters.push(row); save(); return row.id; };
+  const add = l => {
+    const row = { id: ++db.seq, reply_to: null, picked: null, read: null, created: Date.now(), ...l };
+    // 示範模式模擬內容審核：自己寫的信裡有「測試攔截」就當成違規攔下（寄件人這邊看起來一切正常）
+    if (row.sender === ME && plainText(row.body).includes('測試攔截')) {
+      Object.assign(row, { moderation: 'blocked', flags: ['harassment'], moderated: Date.now() });
+      setTimeout(() => listener({ type: 'new_held', id: row.id }), 1500);
+    }
+    db.letters.push(row); save(); return row.id;
+  };
+  const delivered = l => l.moderation !== 'blocked';
   const BOT_REPLIES = [
     '<p>收到你的信了，好開心！</p><p>我這邊一切都好，<b>謝謝你想到我</b>。</p>',
     '<p>哈哈，你寫的讓我笑了好久。</p><ul><li>下次換我說個故事</li><li>記得早點睡</li></ul>',
@@ -761,7 +775,7 @@ function makeDemoApi() {
       if (target === ME) throw new Error('不能寫信給自己喔');
       if (!target || blocked(ME, target)) throw new Error('找不到這位收件人，或對方目前無法收信（示範模式可寄給：小明、阿花、海風）');
       const id = add({ sender: ME, recipient: target, kind: 'letter', status: 'sent', subject: subject.trim().slice(0, 100), body });
-      botAnswer(target, id, 'letter', subject || '你的信');
+      if (delivered(db.letters.find(l => l.id === id))) botAnswer(target, id, 'letter', subject || '你的信');
       return id;
     },
     async throwBottle(subject, body, topicId = null) {
@@ -773,7 +787,7 @@ function makeDemoApi() {
       // 示範模式：幾秒後由「海風」撿到你的瓶子，再回信給你
       setTimeout(() => {
         const b = db.letters.find(l => l.id === id);
-        if (!b || b.status !== 'floating' || blocked(ME, 'bot3')) return;
+        if (!b || b.status !== 'floating' || blocked(ME, 'bot3') || !delivered(b) || b.removed) return;
         Object.assign(b, { recipient: 'bot3', status: 'picked', picked: Date.now() }); save();
         listener({ type: 'bottle_picked', kind: 'bottle', id });
         botAnswer('bot3', id, 'bottle', b.subject || '你的漂流瓶');
@@ -782,7 +796,7 @@ function makeDemoApi() {
     },
     async pickBottle(topicId = null) {
       await delay();
-      const pool = db.letters.filter(l => l.status === 'floating' && l.sender !== ME && !blocked(ME, l.sender) && !l.removed && !db.banned[l.sender]
+      const pool = db.letters.filter(l => l.status === 'floating' && l.sender !== ME && !blocked(ME, l.sender) && !l.removed && !db.banned[l.sender] && delivered(l)
         && (topicId == null || l.topic_id === topicId));
       if (!pool.length) return null;
       const b = pool[Math.floor(Math.random() * pool.length)];
@@ -797,7 +811,7 @@ function makeDemoApi() {
       if (blocked(ME, orig.sender)) throw new Error('目前無法回覆這封信');
       const subject = 'Re: ' + orig.subject.replace(/^(Re: )+/, '');
       const nid = add({ sender: ME, recipient: orig.sender, kind: orig.kind, status: 'sent', reply_to: id, subject: subject.slice(0, 100), body, topic_id: orig.topic_id ?? null });
-      botAnswer(orig.sender, nid, orig.kind, subject);
+      if (delivered(db.letters.find(l => l.id === nid))) botAnswer(orig.sender, nid, orig.kind, subject);
       return nid;
     },
     async markRead(id) { const l = db.letters.find(l => l.id === id && l.recipient === ME); if (l && !l.read) { l.read = Date.now(); save(); } },
@@ -857,6 +871,30 @@ function makeDemoApi() {
         db.letters.forEach(x => { if (x.sender === l.sender && x.status === 'floating') x.removed = Date.now(); });
       } else if (action !== 'remove') throw new Error('不支援的操作');
       l.removed ||= Date.now(); close('actioned'); save();
+    },
+    async listHeld(st) {
+      needAdmin();
+      return db.letters
+        .filter(l => st === 'open' ? (l.moderation === 'blocked' && !l.review && !l.removed) : !!l.review)
+        .map(l => ({
+          letter_id: l.id, kind: l.kind, subject: l.subject, body_html: l.body,
+          topic_emoji: topicOf(l.topic_id)?.emoji ?? null, topic_name: topicOf(l.topic_id)?.name ?? null,
+          letter_created: l.created, flags: l.flags || [],
+          sender_held_letters: db.letters.filter(x => x.sender === l.sender && (x.moderation === 'blocked' || x.review)).length,
+          review: l.review ?? null, reviewed_at: l.reviewed ?? null,
+        }))
+        .sort((a, b) => (b.reviewed_at || b.letter_created) - (a.reviewed_at || a.letter_created));
+    },
+    async resolveHeld(id, action) {
+      needAdmin();
+      const l = db.letters.find(x => x.id === id && x.moderation === 'blocked' && !x.review);
+      if (!l) throw new Error('找不到這封信，可能已經處理過了');
+      if (action === 'release') { Object.assign(l, { moderation: 'approved', review: 'released', reviewed: Date.now() }); save(); return; }
+      if (action === 'ban') {
+        if (l.sender === ME) throw new Error('不能停權自己');
+        db.banned[l.sender] ||= { at: Date.now(), reason: l.subject || '（無主旨）' };
+      } else if (action !== 'remove') throw new Error('不支援的操作');
+      Object.assign(l, { removed: Date.now(), review: action === 'ban' ? 'banned' : 'removed', reviewed: Date.now() }); save();
     },
     async listBanned() {
       needAdmin();
@@ -932,7 +970,7 @@ function makeDemoApi() {
 // =========================================================
 const app = $('#app');
 const state = { view: 'inbox', mail: [], openId: null, nickname: '', isAdmin: false, pickTopic: null, throwTopic: null,
-  showHidden: false, selecting: false, selected: new Set(), reportTab: 'open' };
+  showHidden: false, selecting: false, selected: new Set(), reportTab: 'open', heldTab: 'open' };
 let api;
 
 const demoNote = () => DEMO ? `<div class="demo-note">示範模式：資料只存在這個瀏覽器。在 <code>index.html</code> 填入 Supabase 的 URL 與 key 就會接上真正的後端。</div>` : '';
@@ -972,8 +1010,8 @@ const seenEvents = new Set();
 async function onNotify(ev) {
   const key = ev.type + ':' + (ev.id ?? '');
   if (ev.id != null) { if (seenEvents.has(key)) return; seenEvents.add(key); setTimeout(() => seenEvents.delete(key), 30000); }
-  if (ev.type === 'new_report') {
-    const msg = '有一則新的檢舉需要處理 🚩';
+  if (ev.type === 'new_report' || ev.type === 'new_held') {
+    const msg = ev.type === 'new_held' ? '有一封信被自動攔下，需要確認 🚩' : '有一則新的檢舉需要處理 🚩';
     toast(msg);
     await refreshReportBadge();
     if (state.view === 'admin') render();
@@ -993,7 +1031,10 @@ async function onNotify(ev) {
 async function refreshReportBadge() {
   if (!state.isAdmin) return;
   let n = 0;
-  try { n = (await api.listReports('open') || []).length; } catch {}
+  try {
+    const [r, h] = await Promise.all([api.listReports('open'), api.listHeld('open')]);
+    n = (r || []).length + (h || []).length;
+  } catch {}
   const b = $('#rbadge'); b.hidden = !n; b.textContent = n;
 }
 
@@ -1364,6 +1405,18 @@ async function viewAdmin() {
       <div class="error" id="rerr"></div>
     </div>
     <div class="card">
+      <div class="list-head" style="margin-bottom:6px">
+        <h2>自動攔下的信</h2>
+        <div class="list-tools">
+          <button class="chip ${state.heldTab !== 'handled' ? 'on' : ''}" data-htab="open">待確認</button>
+          <button class="chip ${state.heldTab === 'handled' ? 'on' : ''}" data-htab="handled">已處理</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 0 8px">AI 判斷可能違規、先攔下來的信。寄件人不會知道，收件人也還沒收到。「放行」後會照常送達。${DEMO ? '<br>示範模式：自己寫的信裡有「測試攔截」四個字就會被攔下。' : ''}</p>
+      <div id="hlist" class="muted">載入中…</div>
+      <div class="error" id="herr"></div>
+    </div>
+    <div class="card">
       <h2>停權名單</h2>
       <div id="blist" class="muted">載入中…</div>
       <div class="error" id="berr"></div>
@@ -1515,7 +1568,6 @@ async function viewAdmin() {
     try { list = await api.listReports(tab) || []; }
     catch (e) { if ($('#rlist')) $('#rlist').textContent = e.message; return; }
     const box = $('#rlist'); if (!box) return;
-    if (tab === 'open') { const b = $('#rbadge'); b.hidden = !list.length; b.textContent = list.length; }
     box.className = '';
     box.innerHTML = list.length ? list.map(r => `
       <div class="report" data-id="${r.letter_id}">
@@ -1576,7 +1628,7 @@ async function viewAdmin() {
     busy(b, async () => {
       await api.resolveReport(id, act);
       toast({ dismiss: '已標記為沒問題', remove: '已刪除這封信', ban: '已停權寄件人' }[act]);
-      await Promise.all([loadReports(), act === 'ban' ? loadBanned() : null, loadTopics()]);
+      await Promise.all([loadReports(), act === 'ban' ? loadBanned() : null, loadTopics(), refreshReportBadge()]);
     }, $('#rerr'));
   };
 
@@ -1586,7 +1638,67 @@ async function viewAdmin() {
     busy(b, async () => { await api.unban(b.dataset.handle); toast('已解除停權'); await loadBanned(); }, $('#berr'));
   };
 
-  await Promise.all([loadReports(), loadBanned(), loadTopics(), loadAdmins()]);
+  // ---------- 自動攔下的信 ----------
+  const FLAG = {
+    harassment: '騷擾', 'harassment/threatening': '威脅', hate: '仇恨', 'hate/threatening': '仇恨威脅',
+    illicit: '不法', 'illicit/violent': '暴力不法', sexual: '色情', 'sexual/minors': '涉及未成年',
+    violence: '暴力', 'violence/graphic': '血腥',
+  };
+  const REVIEW = { released: '已放行，照常送達', removed: '已刪除', banned: '已停權寄件人並刪除' };
+
+  async function loadHeld() {
+    const tab = state.heldTab === 'handled' ? 'handled' : 'open';
+    let list = [];
+    try { list = await api.listHeld(tab) || []; }
+    catch (e) { if ($('#hlist')) $('#hlist').textContent = e.message; return; }
+    const box = $('#hlist'); if (!box) return;
+    box.className = '';
+    box.innerHTML = list.length ? list.map(h => `
+      <div class="report" data-id="${h.letter_id}">
+        <div class="report-head">
+          <span>${letterIcon(h)} ${h.kind === 'bottle' ? '漂流瓶' : '信件'}</span>${topicTag(h)}
+          ${(h.flags || []).map(f => `<span class="pill flag">${esc(FLAG[f] || f)}</span>`).join('')}
+        </div>
+        <div class="report-letter">
+          <div class="subj">${esc(h.subject || '（無主旨）')}</div>
+          <div class="letter-body">${sanitize(h.body_html)}</div>
+        </div>
+        <div class="muted" style="font-size:.85rem">寄出於 ${fmt(h.letter_created)}・這位寄件人共有 ${h.sender_held_letters} 封信被攔下過</div>
+        ${tab === 'open' ? `
+          <div class="actions">
+            <button class="icon-btn" data-act="release">放行</button>
+            <button class="icon-btn danger" data-act="remove">刪除</button>
+            <button class="icon-btn danger" data-act="ban">停權寄件人</button>
+          </div>` : `<div class="report-result">處理結果：${REVIEW[h.review] || '已處理'}${h.reviewed_at ? `・${fmt(h.reviewed_at)}` : ''}</div>`}
+      </div>`).join('')
+      : `<p class="muted" style="margin:4px 0">${tab === 'open' ? '沒有被攔下的信 👍' : '還沒有處理過的信'}</p>`;
+    box.querySelectorAll('.report-letter img').forEach(img => img.onclick = () => openLightbox(img.src));
+  }
+
+  app.querySelectorAll('[data-htab]').forEach(c => c.onclick = () => {
+    state.heldTab = c.dataset.htab;
+    app.querySelectorAll('[data-htab]').forEach(x => x.classList.toggle('on', x === c));
+    $('#herr').textContent = '';
+    loadHeld();
+  });
+
+  $('#hlist').onclick = e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const id = Number(b.closest('.report').dataset.id);
+    const act = b.dataset.act;
+    const ask = {
+      remove: '確定刪除這封信？\n\n收件人不會收到，寄件人也不會知道。',
+      ban: '確定停權這位寄件人？\n\n他將不能再寄信、丟瓶子、回信，這封信和他還在海上的瓶子都會被刪掉。\n之後可以在「停權名單」解除。',
+    }[act];
+    if (ask && !confirm(ask)) return;
+    busy(b, async () => {
+      await api.resolveHeld(id, act);
+      toast({ release: '已放行，信會照常送達', remove: '已刪除', ban: '已停權寄件人' }[act]);
+      await Promise.all([loadHeld(), act === 'ban' ? loadBanned() : null, refreshReportBadge()]);
+    }, $('#herr'));
+  };
+
+  await Promise.all([loadReports(), loadHeld(), loadBanned(), loadTopics(), loadAdmins()]);
 }
 
 function viewRead() {
@@ -1778,6 +1890,7 @@ function viewAuth() {
       <label for="pw">密碼（至少 6 碼）</label><input type="password" id="pw" autocomplete="current-password">
       <div class="error" id="err"></div>
       <div class="row"><button class="btn" id="in">登入</button><button class="btn ghost" id="up">註冊</button></div>`}
+      <p class="fine-print">註冊即表示你同意：為了維護社群安全，我們會使用自動化工具檢查信件內容，並委託第三方服務處理。</p>
     </div>`;
   maybeShowIosTip();
   if (DEMO) { $('#enter').onclick = async () => { await api.signIn(); start(); }; return; }
