@@ -180,6 +180,16 @@
   .sel-bar .btn { padding: 6px 12px; font-size: .9rem; }
   .read-tools { display: flex; align-items: center; gap: 6px; margin: 0 0 12px; }
   .read-tools .btn { padding: 6px 12px; font-size: .9rem; }
+  /* ---------- 管理頁：檢舉 ---------- */
+  .report { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-top: 10px; background: #fff; }
+  .report-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-weight: 600; }
+  .report-head .pill { margin-left: 2px; }
+  .report-letter { background: var(--paper); border: 1px solid var(--paper-line); border-radius: 8px; margin: 8px 0; overflow: hidden; }
+  .report-letter .subj { font-weight: 600; padding: 8px 12px 0; }
+  .report-letter .letter-body { min-height: 0; max-height: 260px; overflow: auto; padding: 4px 12px 8px; }
+  .reasons { margin: 6px 0; padding-left: 1.2em; font-size: .92rem; }
+  .report .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .report-result { margin-top: 8px; font-size: .9rem; color: var(--accent); }
   /* ---------- 管理頁 ---------- */
   .trow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
   .trow:last-child { border-bottom: 0; }
@@ -292,7 +302,7 @@
     <button data-view="compose">寫信</button>
     <button data-view="sea">漂流瓶</button>
     <button data-view="sent">寄件備份</button>
-    <button data-view="admin" id="nav-admin" hidden>管理</button>
+    <button data-view="admin" id="nav-admin" hidden>管理<span class="badge" id="rbadge" hidden></span></button>
   </nav>
 </header>
 <main id="app"></main>
@@ -623,6 +633,11 @@ async function makeSupabaseApi() {
     },
     block: id => rpc('block_sender', { p_letter_id: id }),
     report: (id, reason) => rpc('report_letter', { p_letter_id: id, p_reason: reason }),
+    // 檢舉處理（管理者）
+    listReports: st => rpc('admin_list_reports', { p_status: st }),
+    resolveReport: (id, action) => rpc('admin_resolve_report', { p_letter_id: id, p_action: action }),
+    listBanned: () => rpc('admin_list_banned'),
+    unban: handle => rpc('admin_unban', { p_handle: handle }),
     // 即時通知：收聽自己的私人頻道 inbox:<id>
     async subscribe(handler) {
       if (channel) return;
@@ -632,6 +647,7 @@ async function makeSupabaseApi() {
       channel = sb.channel('inbox:' + data.session.user.id, { config: { private: true } })
         .on('broadcast', { event: 'new_letter' }, m => handler({ type: 'new_letter', ...(m.payload || {}) }))
         .on('broadcast', { event: 'bottle_picked' }, m => handler({ type: 'bottle_picked', ...(m.payload || {}) }))
+        .on('broadcast', { event: 'new_report' }, m => handler({ type: 'new_report', ...(m.payload || {}) }))
         .subscribe((status, err) => {
           // 手機把分頁丟到背景一陣子後，這條連線常常會斷掉又不會自己接回來
           // 斷線時把 channel 清空，下次呼叫 subscribe() 就會重新建立一條新的
@@ -678,6 +694,9 @@ function makeDemoApi() {
   if (!db.topics) { db.topics = seedTopics(); db.topicSeq = 5; }
   if (!db.admins) db.admins = ['me'];
   if (!db.states) db.states = {};   // 信件 id → 'hidden' / 'deleted'（示範模式只有「我」一個人）
+  if (!db.banned) db.banned = {};   // 使用者 id → { at, reason }
+  db.reports = (db.reports || []).map(r => r.letter_id ? r : { letter_id: r.id, reason: r.reason, created: Date.now(), status: 'open' });
+  const handleOf = id => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, '0').slice(0, 8);
   const topicOf = id => db.topics.find(t => t.id === id);
   const amAdmin = () => db.admins.includes('me');
   const needAdmin = () => { if (!amAdmin()) throw new Error('只有管理者可以這樣做'); };
@@ -699,7 +718,7 @@ function makeDemoApi() {
   const botAnswer = (botId, origId, kind, subject) => {
     if (!botId.startsWith('bot')) return;
     setTimeout(() => {
-      if (blocked(ME, botId)) return;
+      if (blocked(ME, botId) || db.banned[botId]) return;
       add({ sender: botId, recipient: ME, kind, status: 'sent', reply_to: origId, topic_id: db.letters.find(l => l.id === origId)?.topic_id ?? null,
         subject: 'Re: ' + subject.replace(/^(Re: )+/, ''), body: BOT_REPLIES[Math.floor(Math.random() * BOT_REPLIES.length)] });
       listener({ type: 'new_letter', kind, id: db.seq });
@@ -725,7 +744,7 @@ function makeDemoApi() {
       return db.letters
         .filter(l => l.sender === ME || l.recipient === ME)
         .filter(l => !(l.recipient === ME && db.blocks.some(([a, b]) => a === ME && b === l.sender)))
-        .filter(l => db.states[l.id] !== 'deleted')
+        .filter(l => db.states[l.id] !== 'deleted' && !l.removed)
         .map(l => ({
           id: l.id, kind: l.kind, status: l.status, direction: l.sender === ME ? 'out' : 'in',
           other_name: l.kind === 'bottle' ? null : db.profiles[l.sender === ME ? l.recipient : l.sender]?.nickname,
@@ -763,7 +782,7 @@ function makeDemoApi() {
     },
     async pickBottle(topicId = null) {
       await delay();
-      const pool = db.letters.filter(l => l.status === 'floating' && l.sender !== ME && !blocked(ME, l.sender)
+      const pool = db.letters.filter(l => l.status === 'floating' && l.sender !== ME && !blocked(ME, l.sender) && !l.removed && !db.banned[l.sender]
         && (topicId == null || l.topic_id === topicId));
       if (!pool.length) return null;
       const b = pool[Math.floor(Math.random() * pool.length)];
@@ -798,7 +817,57 @@ function makeDemoApi() {
       save(); return n;
     },
     async block(id) { const l = db.letters.find(l => l.id === id && l.recipient === ME); if (l) { db.blocks.push([ME, l.sender]); save(); } },
-    async report(id, reason) { db.reports.push({ id, reason }); save(); },
+    async report(id, reason) {
+      if (db.reports.some(r => r.letter_id === id)) return;
+      db.reports.push({ letter_id: id, reason: String(reason || '').slice(0, 500), created: Date.now(), status: 'open' });
+      save();
+      listener({ type: 'new_report', id });   // 示範模式裡「我」就是管理者
+    },
+    async listReports(st) {
+      needAdmin();
+      const groups = {};
+      for (const r of db.reports) (groups[r.letter_id] ||= []).push(r);
+      const out = [];
+      for (const [lid, rs] of Object.entries(groups)) {
+        const open = rs.filter(r => r.status === 'open');
+        const pick = st === 'open' ? open : (open.length ? [] : rs);
+        if (!pick.length) continue;
+        const l = db.letters.find(x => x.id === Number(lid)); if (!l) continue;
+        const t = topicOf(l.topic_id);
+        const senderLetters = new Set(db.reports.filter(r => db.letters.find(x => x.id === r.letter_id)?.sender === l.sender).map(r => r.letter_id));
+        const handled = pick.filter(r => r.handled).sort((a, b) => b.handled - a.handled);
+        out.push({
+          letter_id: l.id, kind: l.kind, subject: l.subject, body_html: l.body, topic_emoji: t?.emoji ?? null, topic_name: t?.name ?? null,
+          letter_created: l.created, removed: !!l.removed, sender_banned: !!db.banned[l.sender],
+          report_count: pick.length, reasons: pick.map(r => ({ reason: r.reason, at: r.created })).sort((a, b) => b.at - a.at),
+          last_reported: Math.max(...pick.map(r => r.created)), sender_reported_letters: senderLetters.size,
+          result: handled[0]?.status ?? 'open', handled_at: handled[0]?.handled ?? null,
+        });
+      }
+      return out.sort((a, b) => (b.handled_at || b.last_reported) - (a.handled_at || a.last_reported));
+    },
+    async resolveReport(id, action) {
+      needAdmin();
+      const l = db.letters.find(x => x.id === id); if (!l) throw new Error('找不到這封信');
+      const close = st => db.reports.forEach(r => { if (r.letter_id === id && r.status === 'open') Object.assign(r, { status: st, handled: Date.now() }); });
+      if (action === 'dismiss') { close('dismissed'); save(); return; }
+      if (action === 'ban') {
+        if (l.sender === ME) throw new Error('不能停權自己');
+        db.banned[l.sender] ||= { at: Date.now(), reason: l.subject || '（無主旨）' };
+        db.letters.forEach(x => { if (x.sender === l.sender && x.status === 'floating') x.removed = Date.now(); });
+      } else if (action !== 'remove') throw new Error('不支援的操作');
+      l.removed ||= Date.now(); close('actioned'); save();
+    },
+    async listBanned() {
+      needAdmin();
+      return Object.entries(db.banned).map(([id, b]) => ({ handle: handleOf(id), banned_at: b.at, ban_reason: b.reason })).sort((a, b) => b.banned_at - a.banned_at);
+    },
+    async unban(handle) {
+      needAdmin();
+      const id = Object.keys(db.banned).find(k => handleOf(k) === handle);
+      if (!id) throw new Error('找不到這筆停權紀錄');
+      delete db.banned[id]; save();
+    },
     async subscribe(fn) { listener = fn; },
     async unsubscribe() { listener = () => {}; },
     async savePush() {},
@@ -863,7 +932,7 @@ function makeDemoApi() {
 // =========================================================
 const app = $('#app');
 const state = { view: 'inbox', mail: [], openId: null, nickname: '', isAdmin: false, pickTopic: null, throwTopic: null,
-  showHidden: false, selecting: false, selected: new Set() };
+  showHidden: false, selecting: false, selected: new Set(), reportTab: 'open' };
 let api;
 
 const demoNote = () => DEMO ? `<div class="demo-note">示範模式：資料只存在這個瀏覽器。在 <code>index.html</code> 填入 Supabase 的 URL 與 key 就會接上真正的後端。</div>` : '';
@@ -903,6 +972,14 @@ const seenEvents = new Set();
 async function onNotify(ev) {
   const key = ev.type + ':' + (ev.id ?? '');
   if (ev.id != null) { if (seenEvents.has(key)) return; seenEvents.add(key); setTimeout(() => seenEvents.delete(key), 30000); }
+  if (ev.type === 'new_report') {
+    const msg = '有一則新的檢舉需要處理 🚩';
+    toast(msg);
+    await refreshReportBadge();
+    if (state.view === 'admin') render();
+    systemNotify(msg, 'admin');
+    return;
+  }
   const msg = ev.type === 'bottle_picked' ? '你的漂流瓶被陌生人撿到了 🍾'
     : ev.kind === 'bottle' ? '海上的陌生人回信了 🍾' : '收到一封新信 💌';
   toast(msg);
@@ -910,6 +987,14 @@ async function onNotify(ev) {
   // 只重畫列表；寫信、讀信畫面不動，避免打到一半的字不見
   if (state.view === 'inbox' || state.view === 'sent') render();
   systemNotify(msg, ev.type === 'bottle_picked' ? 'sent' : 'inbox');
+}
+
+// 「管理」頁籤上的待處理檢舉數
+async function refreshReportBadge() {
+  if (!state.isAdmin) return;
+  let n = 0;
+  try { n = (await api.listReports('open') || []).length; } catch {}
+  const b = $('#rbadge'); b.hidden = !n; b.textContent = n;
 }
 
 // 分頁在背景、又沒有推播時，由頁面自己跳系統通知（示範模式或沒設定 VAPID 時）
@@ -1070,7 +1155,7 @@ async function openFromUrl(url) {
   if (!open && !view) return false;
   await loadMail();
   if (open && state.mail.some(m => m.id === open)) { state.from = 'inbox'; go('read', open); return true; }
-  if (['inbox', 'sent', 'sea', 'compose'].includes(view)) { go(view); return true; }
+  if (['inbox', 'sent', 'sea', 'compose'].includes(view) || (view === 'admin' && state.isAdmin)) { go(view); return true; }
   return false;
 }
 
@@ -1266,6 +1351,23 @@ async function viewSea() {
 async function viewAdmin() {
   app.innerHTML = `
     ${DEMO ? '<div class="demo-note">示範模式中你就是管理者，可以直接試用。改動只存在這個瀏覽器。</div>' : ''}
+    <div class="card">
+      <div class="list-head" style="margin-bottom:6px">
+        <h2>檢舉</h2>
+        <div class="list-tools">
+          <button class="chip ${state.reportTab !== 'handled' ? 'on' : ''}" data-rtab="open">待處理</button>
+          <button class="chip ${state.reportTab === 'handled' ? 'on' : ''}" data-rtab="handled">已處理</button>
+        </div>
+      </div>
+      <p class="muted" style="margin:0 0 8px">為了保護匿名，這裡不會顯示寄件人是誰。「停權」會同時刪掉這封信和他還在海上的瓶子。</p>
+      <div id="rlist" class="muted">載入中…</div>
+      <div class="error" id="rerr"></div>
+    </div>
+    <div class="card">
+      <h2>停權名單</h2>
+      <div id="blist" class="muted">載入中…</div>
+      <div class="error" id="berr"></div>
+    </div>
     <div class="card" id="tform">
       <h2 id="tform-title">新增主題</h2>
       <div class="form-grid">
@@ -1403,7 +1505,88 @@ async function viewAdmin() {
     }, $('#aerr'));
   };
 
-  await Promise.all([loadTopics(), loadAdmins()]);
+  // ---------- 檢舉 ----------
+  const RESULT = r => r.result === 'dismissed' ? '判定沒問題'
+    : r.sender_banned ? '已停權寄件人並刪除這封信' : r.removed ? '已刪除這封信' : '已處理';
+
+  async function loadReports() {
+    const tab = state.reportTab === 'handled' ? 'handled' : 'open';
+    let list = [];
+    try { list = await api.listReports(tab) || []; }
+    catch (e) { if ($('#rlist')) $('#rlist').textContent = e.message; return; }
+    const box = $('#rlist'); if (!box) return;
+    if (tab === 'open') { const b = $('#rbadge'); b.hidden = !list.length; b.textContent = list.length; }
+    box.className = '';
+    box.innerHTML = list.length ? list.map(r => `
+      <div class="report" data-id="${r.letter_id}">
+        <div class="report-head">
+          <span>${letterIcon(r)} ${r.kind === 'bottle' ? '漂流瓶' : '信件'}</span>${topicTag(r)}
+          <span class="pill">被檢舉 ${r.report_count} 次</span>
+          ${r.removed ? '<span class="pill">已刪除</span>' : ''}${r.sender_banned ? '<span class="pill">寄件人已停權</span>' : ''}
+        </div>
+        <div class="report-letter">
+          <div class="subj">${esc(r.subject || '（無主旨）')}</div>
+          <div class="letter-body">${sanitize(r.body_html)}</div>
+        </div>
+        <ul class="reasons">${(r.reasons || []).map(x => `<li>「${esc(x.reason || '（沒有填原因）')}」<span class="muted">・${fmt(x.at)}</span></li>`).join('')}</ul>
+        <div class="muted" style="font-size:.85rem">寄出於 ${fmt(r.letter_created)}・這位寄件人共有 ${r.sender_reported_letters} 封信被檢舉</div>
+        ${tab === 'open' ? `
+          <div class="actions">
+            <button class="icon-btn" data-act="dismiss">沒問題</button>
+            <button class="icon-btn danger" data-act="remove">刪除這封信</button>
+            <button class="icon-btn danger" data-act="ban" ${r.sender_banned ? 'disabled' : ''}>停權寄件人</button>
+          </div>` : `<div class="report-result">處理結果：${RESULT(r)}${r.handled_at ? `・${fmt(r.handled_at)}` : ''}</div>`}
+      </div>`).join('')
+      : `<p class="muted" style="margin:4px 0">${tab === 'open' ? '目前沒有待處理的檢舉 👍' : '還沒有處理過的檢舉'}</p>`;
+    box.querySelectorAll('.report-letter img').forEach(img => img.onclick = () => openLightbox(img.src));
+  }
+
+  async function loadBanned() {
+    let list = [];
+    try { list = await api.listBanned() || []; }
+    catch (e) { if ($('#blist')) $('#blist').textContent = e.message; return; }
+    const box = $('#blist'); if (!box) return;
+    box.className = '';
+    box.innerHTML = list.length ? list.map(b => `
+      <div class="trow">
+        <div class="info">
+          <div class="nm">代號 ${esc(b.handle)}</div>
+          <div class="ds">停權於 ${fmt(b.banned_at)}・因為「${esc(b.ban_reason || '（無主旨）')}」</div>
+        </div>
+        <div class="actions"><button class="icon-btn" data-handle="${esc(b.handle)}">解除停權</button></div>
+      </div>`).join('') : '<p class="muted" style="margin:4px 0">沒有被停權的人</p>';
+  }
+
+  app.querySelectorAll('[data-rtab]').forEach(c => c.onclick = () => {
+    state.reportTab = c.dataset.rtab;
+    app.querySelectorAll('[data-rtab]').forEach(x => x.classList.toggle('on', x === c));
+    $('#rerr').textContent = '';
+    loadReports();
+  });
+
+  $('#rlist').onclick = e => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const id = Number(b.closest('.report').dataset.id);
+    const act = b.dataset.act;
+    const ask = {
+      remove: '確定刪除這封信？\n\n收件人和寄件人那邊都會看不到，還在海上的瓶子也會被撈走。',
+      ban: '確定停權這位寄件人？\n\n他將不能再寄信、丟瓶子、回信，這封信和他還在海上的瓶子都會被刪掉。\n之後可以在「停權名單」解除。',
+    }[act];
+    if (ask && !confirm(ask)) return;
+    busy(b, async () => {
+      await api.resolveReport(id, act);
+      toast({ dismiss: '已標記為沒問題', remove: '已刪除這封信', ban: '已停權寄件人' }[act]);
+      await Promise.all([loadReports(), act === 'ban' ? loadBanned() : null, loadTopics()]);
+    }, $('#rerr'));
+  };
+
+  $('#blist').onclick = e => {
+    const b = e.target.closest('button[data-handle]'); if (!b) return;
+    if (!confirm(`確定解除代號 ${b.dataset.handle} 的停權？`)) return;
+    busy(b, async () => { await api.unban(b.dataset.handle); toast('已解除停權'); await loadBanned(); }, $('#berr'));
+  };
+
+  await Promise.all([loadReports(), loadBanned(), loadTopics(), loadAdmins()]);
 }
 
 function viewRead() {
@@ -1632,6 +1815,7 @@ async function start() {
   $('#install').hidden = !installEvent;
   state.isAdmin = await api.isAdmin().catch(() => false);
   $('#nav-admin').hidden = !state.isAdmin;
+  refreshReportBadge();
   setupBell();
   await loadMail();
   if (!(await openFromUrl(location.href))) go('inbox');
